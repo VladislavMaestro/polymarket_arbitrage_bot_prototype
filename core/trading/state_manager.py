@@ -1,6 +1,6 @@
 import logging
 from datetime import datetime
-from typing import List, Optional
+from typing import Optional
 from core.models import MarketInfo, OrderBook
 
 logger = logging.getLogger("StateManager")

@@ -20,6 +20,8 @@ from core.data.price_fetcher import PriceFetcher
 
 logger = logging.getLogger("MarketSession")
 
+PRICE_WINDOW_DELTA = 1e-6
+
 
 class MarketSessionRunner:
     def __init__(
@@ -28,24 +30,28 @@ class MarketSessionRunner:
         price_fetcher: PriceFetcher,
         calculator: ArbitrageCalculator,
         trade_logger: TradeLogger,
-        notifier,
         executor: Optional[TradeExecutor] = None,
     ) -> None:
         self.state_manager = state_manager
         self.price_fetcher = price_fetcher
         self.calculator = calculator
         self.trade_logger = trade_logger
-        self.notifier = notifier
         self.executor: Optional[TradeExecutor] = executor
 
         self.order_book: Optional[OrderBook] = None
         self.is_executing_trade: bool = False
         self.last_trade_time: float = 0.0
+        self.window_anchor_up: Optional[float] = None
+        self.window_anchor_down: Optional[float] = None
+        self.window_trades_count: int = 0
 
     async def run(self, market: MarketInfo) -> None:
         self.state_manager.market = market
         self.state_manager.reset_for_new_market()
         self.order_book = OrderBook()
+        self.window_anchor_up = None
+        self.window_anchor_down = None
+        self.window_trades_count = 0
 
         trade_count = 0
         last_scan_log_time: float = 0.0
@@ -53,6 +59,9 @@ class MarketSessionRunner:
         try:
             async with aiohttp.ClientSession() as session:
                 logger.info(f"Token IDs: YES={market.token_id_yes}, NO={market.token_id_no}")
+
+                if not DRY_RUN and self.executor is not None:
+                    await self.executor.warmup_market(market)
 
                 async with session.ws_connect(
                     WS_ENDPOINT,
@@ -111,8 +120,28 @@ class MarketSessionRunner:
                                         opportunity = self.calculator.calculate_opportunity(up_price, down_price)
 
                                         if opportunity and self.calculator.validate_opportunity(opportunity):
+                                            op_up = opportunity["up_price"]
+                                            op_down = opportunity["down_price"]
+
+                                            if self.window_anchor_up is None or self.window_anchor_down is None:
+                                                self.window_anchor_up = op_up
+                                                self.window_anchor_down = op_down
+                                                self.window_trades_count = 0
+                                            else:
+                                                same_window = (
+                                                    abs(op_up - self.window_anchor_up) <= PRICE_WINDOW_DELTA
+                                                    and abs(op_down - self.window_anchor_down) <= PRICE_WINDOW_DELTA
+                                                )
+                                                if not same_window:
+                                                    self.window_anchor_up = op_up
+                                                    self.window_anchor_down = op_down
+                                                    self.window_trades_count = 0
+
+                                            if self.window_trades_count >= 2:
+                                                logger.info("Достигнут лимит сделок для текущего арбитражного окна, сделка пропущена")
+                                                continue
+
                                             if self.is_executing_trade:
-                                                logger.info("Сделка в исполнении, пропускаем арбитраж")
                                                 continue
 
                                             required = opportunity["total_bet"]
@@ -146,25 +175,18 @@ class MarketSessionRunner:
                                                         paper_mode=DRY_RUN,
                                                     )
 
-                                                    if self.notifier:
-                                                        self.notifier.notify_trade(
-                                                            side="UP/DOWN",
-                                                            price=float(opportunity["up_price"]),
-                                                            qty=float(opportunity["contracts_up"]),
-                                                            pair_cost=float(opportunity["total_bet"]),
-                                                            profit=float(opportunity["arbitrage_diff"] * opportunity["total_bet"]),
-                                                        )
-
                                                     logger.info(f"Сделка #{trade_count} выполнена")
 
+                                                    self.window_trades_count += 1
+
                                                     self.last_trade_time = datetime.now().timestamp()
-                                                    await asyncio.sleep(1.0)
+                                                    await asyncio.sleep(5.2)
 
                                             finally:
                                                 self.is_executing_trade = False
 
                             elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
-                                logger.warning("WebSocket закрыт или ошибка - выходим из цикла")
+                                logger.warning("WebSocket закрыт или ошибка")
                                 break
 
                         except asyncio.TimeoutError:
@@ -233,21 +255,10 @@ class MarketSessionRunner:
 
                 if prices:
                     logger.info(f"Текущие цены: UP=${prices['up']:.3f}, DOWN=${prices['down']:.3f}")
-
-                if self.notifier:
-                    self.notifier.notify_market_end(
-                        slug=market.slug,
-                        trades=trade_count,
-                        profit=0.0,
-                        qty_yes=position['contracts_up'],
-                        qty_no=position['contracts_down'],
-                    )
             else:
                 logger.info("Позиция не была открыта")
 
         except Exception as e:
             logger.error(f"Ошибка завершения сессии: {e}")
-            if self.notifier:
-                self.notifier.notify_error(f"Ошибка завершения: {e}")
 
         logger.info(f"{'=' * 80}\n")

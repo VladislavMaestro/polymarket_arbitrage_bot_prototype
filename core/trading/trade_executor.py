@@ -15,6 +15,45 @@ class TradeExecutor:
         self.client = client
         logger.info(f"TradeExecutor инициализирован (DRY_RUN={DRY_RUN})")
     
+    async def warmup_market(self, market: MarketInfo) -> None:
+        """Предварительная подготовка клиента для рынка.
+
+        Создает по одному "холостому" ордеру для каждой ноги, чтобы
+        py-clob-client один раз сходил за tick-size / neg-risk / fee-rate
+        и закешировал эти значения до первой реальной сделки.
+        Ордеры НЕ отправляются на биржу, выполняется только create_order.
+        """
+
+        try:
+            loop = asyncio.get_running_loop()
+
+            dummy_up = OrderArgs(
+                token_id=market.token_id_yes,
+                price=0.5,
+                size=1.0,
+                side=BUY,
+            )
+
+            dummy_down = OrderArgs(
+                token_id=market.token_id_no,
+                price=0.5,
+                size=1.0,
+                side=BUY,
+            )
+
+            await asyncio.gather(
+                loop.run_in_executor(None, self.client.create_order, dummy_up),
+                loop.run_in_executor(None, self.client.create_order, dummy_down),
+            )
+
+            logger.info(
+                "Предварительная инициализация рынка завершена (warmup), slug=%s",
+                getattr(market, "slug", "unknown"),
+            )
+
+        except Exception as e:
+            logger.warning(f"Ошибка warmup_market для рынка {getattr(market, 'slug', 'unknown')}: {e}")
+
     async def execute_balanced_trade(
         self, 
         market: MarketInfo, 
@@ -96,8 +135,8 @@ class TradeExecutor:
         market: MarketInfo,
         opportunity: Dict
     ) -> bool:
-        logger.info("Используем BATCH ORDERS для атомарного входа")
-        
+          
+            
         try:
             loop = asyncio.get_running_loop()
             results = await loop.run_in_executor(None, self.client.post_orders, orders)

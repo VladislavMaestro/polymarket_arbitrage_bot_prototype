@@ -1,12 +1,7 @@
 import asyncio
-import json
 import logging
-import os
-import time
-from datetime import datetime, timezone
 from typing import Optional
 
-import aiohttp
 from config.config_new_bot import (
     ASSETS,
     BALANCE_PERCENT_PER_TRADE,
@@ -15,7 +10,6 @@ from config.config_new_bot import (
     MIN_ARBITRAGE_THRESHOLD,
     MIN_CONTRACTS,
     MIN_SUM_PROBABILITY,
-    MONITORING_DURATION_MINUTES,
     POLYGON,
     POLYMARKET_PROXY,
     PRIVATE_KEY,
@@ -27,14 +21,8 @@ from core.trading.arbitrage_calculator import ArbitrageCalculator
 from core.trading.state_manager import StateManager
 from core.trading.trade_logger import TradeLogger
 from core.trading.balance_watcher import BalanceWatcher, fetch_effective_balance_sync
-from utils.telegram_notifier import init_notifier, get_notifier
 from core.trading.trade_executor import TradeExecutor
 from py_clob_client import ClobClient
-
-try:  # Web3 опционален, бот работает и без него
-    from web3 import Web3
-except ImportError:  # pragma: no cover
-    Web3 = None
 
 logging.basicConfig(
     level=logging.INFO,
@@ -49,8 +37,6 @@ class BalancedArbitrageBot:
         self.market_discovery = MarketDiscovery(ASSETS)
         self.price_fetcher = PriceFetcher()
         
-        # В тестовом режиме всегда используем бумажный баланс,
-        # в реальном — пробуем прочитать on-chain USDC с fallback на PAPER_BALANCE
         balance = self._init_starting_balance()
         self.calculator = ArbitrageCalculator(
             deposit_balance=balance,
@@ -61,14 +47,8 @@ class BalancedArbitrageBot:
         )
         self.state_manager = StateManager(balance)
         self.trade_logger = TradeLogger()
-        # Executor создаём только после инициализации клиента
         self.executor: Optional[TradeExecutor] = None
-        # Вотчер баланса (в реальном режиме)
         self.balance_watcher: Optional[BalanceWatcher] = None
-        
-        telegram_token = os.getenv('TELEGRAM_BOT_TOKEN', '')
-        telegram_chat_id = os.getenv('TELEGRAM_CHAT_ID', '')
-        self.notifier = init_notifier(telegram_token, telegram_chat_id)
         
     def _init_starting_balance(self) -> float:
         balance = fetch_effective_balance_sync()
@@ -107,7 +87,6 @@ class BalancedArbitrageBot:
                 logger.error(f"Ошибка инициализации API credentials: {e}")
                 return False
             
-            # Инициализируем executor только когда есть рабочий client
             self.executor = TradeExecutor(self.client)
             return True
             
@@ -116,78 +95,54 @@ class BalancedArbitrageBot:
             return False
     
     async def run(self):
-        try:
-            # Запуск Telegram notifier
-            if self.notifier:
-                await self.notifier.start()
-                self.notifier.notify_startup(
-                    mode="ТЕСТОВЫЙ" if DRY_RUN else "РЕАЛЬНЫЙ",
-                    assets=ASSETS
-                )
-            
-            if not await self.initialize_client():
-                logger.error("Не удалось инициализировать клиент")
-                return
-            
-            # В реальном режиме запускаем асинхронный вотчер баланса
-            if not DRY_RUN:
-                self.balance_watcher = BalanceWatcher(
-                    state_manager=self.state_manager,
-                    calculator=self.calculator,
-                )
-                asyncio.create_task(self.balance_watcher.run())
-            
-            logger.info("=" * 80)
-            logger.info("БОТ ЗАПУЩЕН")
-            logger.info(f"Режим: {'ТЕСТОВЫЙ' if DRY_RUN else 'РЕАЛЬНЫЙ'}")
-            logger.info(f"Депозит: ${self.state_manager.balance:.2f}")
-            logger.info(f"Активы: {', '.join(ASSETS)}")
-            logger.info("=" * 80)
-            
-            while True:
-                try:
-                    market = await self.market_discovery.find_active_market()
-                    
-                    if market:
-                        logger.info(f"\n{'=' * 80}")
-                        logger.info(f"НАЙДЕН РЫНОК: {market.question}")
-                        logger.info(f"{'=' * 80}")
-                        
-                        # Уведомление о новом рынке
-                        if self.notifier:
-                            ttl = MONITORING_DURATION_MINUTES * 60
-                            self.notifier.notify_new_market(market.slug, ttl)
-                        
-                        # Перед каждой новой 15-минуткой в реальном режиме обновляем баланс с ончейна
-                        if not DRY_RUN:
-                            self._refresh_balance_before_market()
+        if not await self.initialize_client():
+            logger.error("Не удалось инициализировать клиент")
+            return
 
-                        # Мониторинг и торговля по рынку в отдельном помощнике
-                        session_runner = MarketSessionRunner(
-                            state_manager=self.state_manager,
-                            price_fetcher=self.price_fetcher,
-                            calculator=self.calculator,
-                            trade_logger=self.trade_logger,
-                            notifier=self.notifier,
-                            executor=self.executor,
-                        )
-                        await session_runner.run(market)
-                    else:
-                        logger.info("Активный рынок не найден, ожидание...")
-                        await asyncio.sleep(SCAN_INTERVAL_SECONDS)
-                
-                except KeyboardInterrupt:
-                    logger.info("\nОстановка бота...")
-                    break
-                except Exception as e:
-                    logger.error(f"Ошибка в главном цикле: {e}")
-                    if self.notifier:
-                        self.notifier.notify_error(str(e))
-                    await asyncio.sleep(10)
-        
-        finally:
-            if self.notifier:
-                await self.notifier.stop()
+        if not DRY_RUN:
+            self.balance_watcher = BalanceWatcher(
+                state_manager=self.state_manager,
+                calculator=self.calculator,
+            )
+            asyncio.create_task(self.balance_watcher.run())
+
+        logger.info("=" * 80)
+        logger.info("БОТ ЗАПУЩЕН")
+        logger.info(f"Режим: {'ТЕСТОВЫЙ' if DRY_RUN else 'РЕАЛЬНЫЙ'}")
+        logger.info(f"Депозит: ${self.state_manager.balance:.2f}")
+        logger.info(f"Активы: {', '.join(ASSETS)}")
+        logger.info("=" * 80)
+
+        while True:
+            try:
+                market = await self.market_discovery.find_active_market()
+
+                if market:
+                    logger.info(f"\n{'=' * 80}")
+                    logger.info(f"НАЙДЕН РЫНОК: {market.question}")
+                    logger.info(f"{'=' * 80}")
+
+                    if not DRY_RUN:
+                        self._refresh_balance_before_market()
+
+                    session_runner = MarketSessionRunner(
+                        state_manager=self.state_manager,
+                        price_fetcher=self.price_fetcher,
+                        calculator=self.calculator,
+                        trade_logger=self.trade_logger,
+                        executor=self.executor,
+                    )
+                    await session_runner.run(market)
+                else:
+                    logger.info("Активный рынок не найден, ожидание...")
+                    await asyncio.sleep(SCAN_INTERVAL_SECONDS)
+
+            except KeyboardInterrupt:
+                logger.info("\nОстановка бота...")
+                break
+            except Exception as e:
+                logger.error(f"Ошибка в главном цикле: {e}")
+                await asyncio.sleep(10)
 
     def _refresh_balance_before_market(self) -> None:
         if DRY_RUN:

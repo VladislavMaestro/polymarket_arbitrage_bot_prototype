@@ -91,7 +91,7 @@ class MarketDiscovery:
                                 description=market.get('description', '')
                             )
                             
-                            logger.info(f"✓ Найден 15-минутный рынок: {slug}")
+                            logger.info(f"  Найден 15-минутный рынок: {slug}")
                             logger.info(f"  Вопрос: {market_info.question}")
                             logger.info(f"  Истекает через: {time_to_expiry/60:.1f} минут")
                             return market_info
